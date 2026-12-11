@@ -2081,6 +2081,7 @@ def _act_quant_fast_tiled(
     Outer,
     I: tl.constexpr,
     FP4: tl.constexpr,
+    SILU: tl.constexpr,
     B_BLK: tl.constexpr,
     NUM_PROGS: tl.constexpr,
 ):
@@ -2109,13 +2110,16 @@ def _act_quant_fast_tiled(
                     is_pure=True,
                     pack=1,
                 )
-                gate = 4.0 * tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(gate, 4.0)], dtype=tl.float32, is_pure=True, pack=1
-                )
-                up = 25.0 * tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(up, 25.0)], dtype=tl.float32, is_pure=True, pack=1
-                )
-                v_bf = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
+                if SILU:
+                    v_bf = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
+                else:
+                    gate = 4.0 * tl.inline_asm_elementwise(
+                        "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(gate, 4.0)], dtype=tl.float32, is_pure=True, pack=1
+                    )
+                    up = 25.0 * tl.inline_asm_elementwise(
+                        "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(up, 25.0)], dtype=tl.float32, is_pure=True, pack=1
+                    )
+                    v_bf = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
                 amax = tl.maximum(amax, tl.max(tl.abs(v_bf), 0))
             encode = tl.minimum(tl.div_rn(1536.0, amax), 3.4028234663852886e38)
             inv_enc = tl.div_rn(1.0, encode)
@@ -2135,13 +2139,16 @@ def _act_quant_fast_tiled(
                     is_pure=True,
                     pack=1,
                 )
-                gate = 4.0 * tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(gate, 4.0)], dtype=tl.float32, is_pure=True, pack=1
-                )
-                up = 25.0 * tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(up, 25.0)], dtype=tl.float32, is_pure=True, pack=1
-                )
-                x = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
+                if SILU:
+                    x = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
+                else:
+                    gate = 4.0 * tl.inline_asm_elementwise(
+                        "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(gate, 4.0)], dtype=tl.float32, is_pure=True, pack=1
+                    )
+                    up = 25.0 * tl.inline_asm_elementwise(
+                        "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(up, 25.0)], dtype=tl.float32, is_pure=True, pack=1
+                    )
+                    x = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
                 q, s = _4o6_quantize_block(x, encode, inv_enc, outer, B_BLK)
                 tl.store(Q + row * (I // 2) + (c0 // 2) + half_ar, q, (c0 // 2) + half_ar < I // 2)
                 tl.store(S + row * (I // 16) + (c0 // 16) + s16_ar, s, (c0 // 16) + s16_ar < I // 16)
@@ -2161,13 +2168,16 @@ def _act_quant_fast_tiled(
                     is_pure=True,
                     pack=1,
                 )
-                gate = 4.0 * tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(gate, 4.0)], dtype=tl.float32, is_pure=True, pack=1
-                )
-                up = 25.0 * tl.inline_asm_elementwise(
-                    "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(up, 25.0)], dtype=tl.float32, is_pure=True, pack=1
-                )
-                x = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
+                if SILU:
+                    x = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
+                else:
+                    gate = 4.0 * tl.inline_asm_elementwise(
+                        "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(gate, 4.0)], dtype=tl.float32, is_pure=True, pack=1
+                    )
+                    up = 25.0 * tl.inline_asm_elementwise(
+                        "tanh.approx.f32 $0, $1;", "=f,f", [tl.div_rn(up, 25.0)], dtype=tl.float32, is_pure=True, pack=1
+                    )
+                    x = tl.where(cm, ((gate * sig) * up * w_r).to(tl.bfloat16).to(tl.float32), 0.0)
                 xr = tl.reshape(x, (B_BLK // 32, 32))
                 raw = tl.max(tl.abs(xr), 1) * (1.0 / 448.0)
                 minimum = tl.full((), 2.0**-127, tl.float32)
@@ -2478,7 +2488,10 @@ class FastTileSiTUExperts:
     - Accumulates deterministically into `[T, H]` FP32 over compacted hit-tokens only.
     """
 
-    def __init__(self, weights: Any, *, tokens: int, top_k: int) -> None:
+    def __init__(self, weights: Any, *, tokens: int, top_k: int, act: str = "situ") -> None:
+        if act not in ("situ", "silu"):
+            raise ValueError("fast-tile activation must be situ or silu")
+        self.act = act
         from torch.fx.experimental.proxy_tensor import get_proxy_mode
         import triton
         from triton.runtime.jit import MockTensor
@@ -2608,6 +2621,7 @@ class FastTileSiTUExperts:
             B_q=b_q,
             B_s=b_s,
             NUM_PROGS=n_gather,
+            SILU=(self.act == "silu"),
         )
 
         pair_out = empty((r, 2 * i), torch.bfloat16)
