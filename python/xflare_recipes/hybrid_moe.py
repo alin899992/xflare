@@ -2621,7 +2621,6 @@ class FastTileSiTUExperts:
             B_q=b_q,
             B_s=b_s,
             NUM_PROGS=n_gather,
-            SILU=(self.act == "silu"),
         )
 
         pair_out = empty((r, 2 * i), torch.bfloat16)
@@ -2655,6 +2654,7 @@ class FastTileSiTUExperts:
             (n_gather,),
             I=i,
             FP4=fp4,
+            SILU=(self.act == "silu"),
             B_BLK=256,
             NUM_PROGS=n_gather,
             num_warps=4,
