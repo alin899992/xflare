@@ -18,8 +18,23 @@ from dataclasses import dataclass
 import torch
 
 from hyperflare_recipes.components.weights import DirectWeightLoader
+from ignition.preparation.persistent import persistent_copy, persistent_zeros
+from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .config import ModelConfig
+
+
+@dataclass(frozen=True)
+class _MiniExperts:
+    """Row-layout expert tensors shared by the hybrid hot, staged, and pool paths."""
+
+    w13: torch.Tensor
+    s13: torch.Tensor
+    g13: torch.Tensor
+    w2: torch.Tensor
+    s2: torch.Tensor
+    g2: torch.Tensor
+    nvfp4: bool
 
 PREFIX = "model"
 
@@ -369,6 +384,82 @@ class GlmWeightLoader(DirectWeightLoader):
                            a1.reciprocal().contiguous(), down_act.reciprocal().contiguous()),
         )
 
+    def _nvfp4_experts(self, prefix: str, ids: tuple[int, ...], first: int, last: int):
+        """Native ModelOpt NVFP4 expert tensors: checkpoint block scales kept verbatim.
+
+        The XFW2 pool stores the same layout, so hot and staged experts need no re-encode.
+        ``g13``/``g2`` carry the outer ``(amax, denominator)`` pair the kernels expect;
+        ModelOpt exports ``weight_scale_2 = amax / 6``, so ``(6 * scale_2, 6)`` reproduces
+        the checkpoint's outer scale exactly.
+        """
+        config = self.config
+        hidden = config.hidden
+        local = last - first
+        count = len(ids)
+        device = self.device
+
+        up_w = torch.empty((count, local, hidden // 2), dtype=torch.uint8, device=device)
+        up_s = torch.empty((count, local, hidden // 16), dtype=torch.float8_e4m3fn, device=device)
+        gate_w = torch.empty((count, local, hidden // 2), dtype=torch.uint8, device=device)
+        gate_s = torch.empty((count, local, hidden // 16), dtype=torch.float8_e4m3fn, device=device)
+        down_w = torch.empty((count, hidden, local // 2), dtype=torch.uint8, device=device)
+        down_s = torch.empty((count, hidden, local // 16), dtype=torch.float8_e4m3fn, device=device)
+
+        up_s2: list[float] = []
+        gate_s2: list[float] = []
+        down_s2: list[float] = []
+        for idx, expert_id in enumerate(ids):
+            ep = f"{prefix}.{expert_id}"
+            up_s2.append(float(self._sources[f"{ep}.up_proj.weight_scale_2"].item()))
+            gate_s2.append(float(self._sources[f"{ep}.gate_proj.weight_scale_2"].item()))
+            down_s2.append(float(self._sources[f"{ep}.down_proj.weight_scale_2"].item()))
+            self._copy(up_w[idx], self._sources[f"{ep}.up_proj.weight"][first:last], numeric=False)
+            self._copy(up_s[idx], self._sources[f"{ep}.up_proj.weight_scale"][first:last], numeric=False)
+            self._copy(gate_w[idx], self._sources[f"{ep}.gate_proj.weight"][first:last], numeric=False)
+            self._copy(gate_s[idx], self._sources[f"{ep}.gate_proj.weight_scale"][first:last], numeric=False)
+            self._copy(down_w[idx], self._sources[f"{ep}.down_proj.weight"][:, first // 2:last // 2], numeric=False)
+            self._copy(down_s[idx], self._sources[f"{ep}.down_proj.weight_scale"][:, first // 16:last // 16], numeric=False)
+        self._session.flush()
+
+        w13 = persistent_zeros((count, 2 * local, hidden // 2), dtype=torch.uint8, device=device)
+        s13 = persistent_zeros((count, 2 * local, hidden // 16), dtype=torch.float8_e4m3fn, device=device)
+        w2 = persistent_zeros((count, hidden, local // 2), dtype=torch.uint8, device=device)
+        s2 = persistent_zeros((count, hidden, local // 16), dtype=torch.float8_e4m3fn, device=device)
+        w13[:, :local].copy_(up_w)
+        w13[:, local:].copy_(gate_w)
+        s13[:, :local].copy_(up_s)
+        s13[:, local:].copy_(gate_s)
+        w2.copy_(down_w)
+        s2.copy_(down_s)
+        del up_w, up_s, gate_w, gate_s, down_w, down_s
+
+        gate_up = torch.tensor([[6.0 * g, 6.0] for g in gate_s2], dtype=torch.float32, device=device)
+        down = torch.tensor([[6.0 * d, 6.0] for d in down_s2], dtype=torch.float32, device=device)
+        g13 = persistent_copy(gate_up.t().contiguous())
+        g2 = persistent_copy(down.t().contiguous())
+        for tensor in (w13, s13, w2, s2, g13, g2):
+            record_numeric_tensor(tensor)
+        return _MiniExperts(w13=w13, s13=s13, g13=g13, w2=w2, s2=s2, g2=g2, nvfp4=True)
+
+    def _hybrid_experts(self, prefix: str, ids: tuple[int, ...], first: int, last: int,
+                        runtime) -> object:
+        """Hot experts in the format the runtime was exported for (native NVFP4 or MXFP4)."""
+        if runtime.config.format_for_layer(self._layer_for_prefix(prefix)) == 1:
+            # b12x native ModelOpt NVFP4 prepared experts (keeps checkpoint bytes and gains).
+            # A16 keeps BF16 activations so the comparison isolates the weight format.
+            config = self.config
+            return self.load_fp4_experts(
+                tuple(f"{prefix}.{i}" for i in ids),
+                hidden_size=config.hidden, intermediate_size=config.moe_intermediate,
+                intermediate_range=(first, last), format="nvfp4", activation_mode="a16",
+            )
+        return self._mxfp4_experts(prefix, ids, first, last)
+
+    @staticmethod
+    def _layer_for_prefix(prefix: str) -> int:
+        # ``model.layers.<L>.mlp.experts`` -> L
+        return int(prefix.split("layers.", 1)[1].split(".", 1)[0])
+
     def _mxfp4_experts(self, prefix: str, ids: tuple[int, ...], first: int, last: int):
         from b12x.moe import fused_moe as moe
 
@@ -519,7 +610,7 @@ class GlmWeightLoader(DirectWeightLoader):
         ids = tuple(hot[slot_layer])
         src_w = self._sources[f"{prefix}.0.gate_proj.weight"]
         if src_w.dtype == torch.uint8:
-            hot_weights = self._mxfp4_experts(prefix, ids, first, last)
+            hot_weights = self._hybrid_experts(prefix, ids, first, last, runtime)
         else:
             hot_weights = self._mxfp4_bf16_experts(prefix, ids, first, last)
         staged = staged_1 = None
@@ -529,9 +620,19 @@ class GlmWeightLoader(DirectWeightLoader):
             # needs one layer's tile experts registered up front (xflare's loader does this too).
             tile = min(runtime.config.stage_tile_experts, config.experts)
             stage_ids = tuple(range(tile))
-            staged = self._mxfp4_experts(prefix, stage_ids, first, last)
-            staged_1 = self._mxfp4_experts(prefix, stage_ids, first, last) if runtime.config.stage_dma else None
-            runtime.register_stage_experts(staged, staged_1)
+            fmt = runtime.config.format_for_layer(layer)
+            if fmt == 1:
+                # Stage-DMA rings upload native NVFP4 tiles, so the staged container keeps the
+                # checkpoint bytes and the (amax, denominator) pair the format-aware ring expects.
+                staged = self._nvfp4_experts(prefix, stage_ids, first, last)
+                staged_1 = (self._nvfp4_experts(prefix, stage_ids, first, last)
+                            if runtime.config.stage_dma else None)
+                runtime.register_stage_experts_for_format(fmt, staged, staged_1)
+            else:
+                staged = self._mxfp4_experts(prefix, stage_ids, first, last)
+                staged_1 = (self._mxfp4_experts(prefix, stage_ids, first, last)
+                            if runtime.config.stage_dma else None)
+                runtime.register_stage_experts(staged, staged_1)
         slot_map = runtime.register_layer_map(layer, list(ids))
         if runtime.config.host_mode == "mailbox":
             runtime.register_layer_weights(layer, hot_weights)

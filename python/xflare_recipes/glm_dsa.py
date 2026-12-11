@@ -50,6 +50,8 @@ class XFlareGlmTP1Config(glm_bootstrap.PreparationConfig):
     layer_major_prefill: bool = False
     context_recall: bool = False
     include_vision: bool = False
+    #: Native ModelOpt NVFP4 hot/staged experts matching an XFW2 NVFP4 pool (no MXFP4 re-encode).
+    native_nvfp4: bool = False
 
 
 def load_glm_hot_expert_profile(profile_path, *, num_layers: int, num_experts: int,
@@ -189,8 +191,13 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
     routed_layers = model.layers - model.dense_layers
     use_mtp = getattr(config, "mtp", False)
     hybrid_num_layers = model.layers + (1 if use_mtp else 0)
+    # Per-layer expert format: 1 = row NVFP4, 0 = b12x MXFP4. Native NVFP4 keeps the
+    # checkpoint's block-16 E4M3 scales, so hot/staged experts match the XFW2 pool bytes.
+    layer_formats = (tuple(1 for _ in range(hybrid_num_layers))
+                     if getattr(config, "native_nvfp4", False) else ())
     hybrid = HybridMoeConfig(
         num_layers=hybrid_num_layers,
+        layer_formats=layer_formats,
         num_experts=model.experts,
         hidden_size=model.hidden,
         intermediate_size=model.moe_intermediate,

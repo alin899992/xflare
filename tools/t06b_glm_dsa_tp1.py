@@ -66,6 +66,7 @@ def main() -> int:
     ap.add_argument("--mtp-only", action="store_true", help="Skip duplicate -no-mtp graphs (saves ~1.5 GiB CUDA Graph driver VRAM + 2x faster capture)")
     ap.add_argument("--dynamic-hot-swap", action="store_true", help="Enable Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swapping")
     ap.add_argument("--cpushare-prefill", action="store_true", help="Enable v2.3 zero-VRAM cooperative Prefill CPU-Share (offload last 2 cold tiles to 64 EPYC cores)")
+    ap.add_argument("--native-nvfp4", action="store_true", help="Keep ModelOpt NVFP4 experts native (hot/staged) to match an XFW2 NVFP4 pool; no MXFP4 re-encode")
     ap.add_argument("--context-recall", action="store_true", help="Enable v2.3 100%% lossless GPU Context Recall (1M ring + 5/3-gram exact proposal override)")
     ap.add_argument("--vision", action="store_true", help="Enable native DeepSeek-V4.1 multimodal Vision encoder (ViT + aligner + image placeholder tokens)")
     ap.add_argument("--image-concurrency", type=int, default=None, help="Max concurrent in-flight image requests (default None -> min(4, max_active))")
@@ -146,6 +147,7 @@ def main() -> int:
         snapshot_budget_bytes=args.snapshot_budget_mib << 20,
         headroom_bytes=args.headroom_mib << 20,
         include_vision=bool(args.vision),
+        native_nvfp4=bool(args.native_nvfp4),
     )
 
     t0 = time.monotonic()

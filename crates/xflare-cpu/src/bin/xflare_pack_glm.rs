@@ -1,14 +1,15 @@
-//! GLM-5.3 (`glm_moe_dsa`) NVFP4 -> XFW1 MXFP4 packer.
+//! GLM-5.3 (`glm_moe_dsa`) NVFP4 -> XFW1 MXFP4 or XFW2 native-NVFP4 packer.
 //!
 //! The checkpoint stores each routed expert as ModelOpt NVFP4: `u8` packed E2M1 nibbles with one
 //! `F8_E4M3` scale per 16-element block plus one `F32` scale per tensor. xflare's CPU expert engine
 //! consumes MXFP4: E2M1 nibbles with one `ue8m0` (power-of-two) scale per 32-element block. This
-//! tool reads the checkpoint's NVFP4 tensors and transcodes them into the XFW1 row layout
+//! tool reads the checkpoint's NVFP4 tensors and writes either the XFW1 MXFP4 row layout
 //! (`[gate scales][up scales][interleaved 16B gate | 16B up]` per gate/up row, `[down scales][down
-//! nibbles]` per down row) without materialising an intermediate checkpoint.
+//! nibbles]` per down row) or, with `--format nvfp4`, the XFW2 native-NVFP4 row layout that keeps
+//! the checkpoint's E4M3 block-16 scales verbatim behind a 64-byte `Nvfp4ExpertMeta` prefix.
 //!
 //! Usage:
-//!   xflare_pack_glm --model-dir <ckpt> --out-dir <dir> [--num-layers 78] [--first-routed 3]
+//!   xflare_pack_glm --model-dir <ckpt> --out-dir <dir> [--format mxfp4|nvfp4] [--num-layers 78] [--first-routed 3]
 //!                   [--num-experts 256] [--hidden 6144] [--inter 2048] [--num-nodes 1]
 //!                   [--workers 16]
 
@@ -23,8 +24,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
 use xflare_cpu::xfw::{
-    write_xfw_header, XfwHeader, XfwPoolManifest, XFW_HEADER_BYTES, XFW_MAGIC, XFW_VERSION,
+    write_xfw_header, write_xfw_header_v2, XfwHeader, XfwHeaderV2Ext, XfwPoolManifest,
+    XFW_HEADER_BYTES, XFW_MAGIC, XFW_VERSION, XFW_VERSION_V2,
 };
+use xflare_cpu::Nvfp4ExpertMeta;
 
 #[derive(Deserialize)]
 struct SafetensorsIndex {
@@ -182,6 +185,7 @@ fn main() -> io::Result<()> {
     let mut num_nodes: usize = 1;
     let mut workers: usize = 16;
     let mut only_layer: Option<usize> = None;
+    let mut fmt = String::from("mxfp4");
 
     let mut i = 1;
     while i < args.len() {
@@ -196,6 +200,7 @@ fn main() -> io::Result<()> {
             "--num-nodes" => { i += 1; num_nodes = args[i].parse().unwrap(); }
             "--workers" => { i += 1; workers = args[i].parse().unwrap(); }
             "--only-layer" => { i += 1; only_layer = Some(args[i].parse().unwrap()); }
+            "--format" => { i += 1; fmt = args[i].clone(); }
             other => {
                 eprintln!("Unknown arg: {other}");
                 std::process::exit(2);
@@ -213,16 +218,26 @@ fn main() -> io::Result<()> {
         std::process::exit(2);
     });
 
+    let nvfp4 = match fmt.as_str() {
+        "mxfp4" => false,
+        "nvfp4" => true,
+        other => {
+            eprintln!("Unknown --format {other} (expected mxfp4 or nvfp4)");
+            std::process::exit(2);
+        }
+    };
     let t0 = Instant::now();
     let h_blks = hidden / 32;
     let i_blks = inter / 32;
-    let gu_rb = h_blks * 2 + hidden;
-    let dn_rb = i_blks + inter / 2;
+    let meta_bytes = if nvfp4 { std::mem::size_of::<Nvfp4ExpertMeta>() } else { 0 };
+    let gu_rb = if nvfp4 { (hidden / 16) * 2 + hidden } else { h_blks * 2 + hidden };
+    let dn_rb = if nvfp4 { inter / 16 + inter / 2 } else { i_blks + inter / 2 };
     let i_n = inter / num_nodes;
     let h_n = hidden / num_nodes;
     let gu_bytes = i_n * gu_rb;
     let dn_bytes = h_n * dn_rb;
-    let expert_stride = (gu_bytes + dn_bytes + 63) & !63;
+    let align = if nvfp4 { 4096 } else { 64 };
+    let expert_stride = (meta_bytes + gu_bytes + dn_bytes + (align - 1)) & !(align - 1);
     let total_per_node = (num_layers * num_experts) as u64 * expert_stride as u64;
     println!(
         "[pack_glm] L={num_layers} E={num_experts} H={hidden} I={inter} nodes={num_nodes} stride={expert_stride} B \
@@ -267,7 +282,7 @@ fn main() -> io::Result<()> {
         let mut f = fs::OpenOptions::new().create(true).write(true).truncate(true).open(&p)?;
         let hdr = XfwHeader {
             magic: XFW_MAGIC,
-            version: XFW_VERSION,
+            version: if nvfp4 { XFW_VERSION_V2 } else { XFW_VERSION },
             num_layers: num_layers as u32,
             num_experts: num_experts as u32,
             hidden: hidden as u32,
@@ -282,7 +297,25 @@ fn main() -> io::Result<()> {
             payload_offset: XFW_HEADER_BYTES as u64,
             total_payload_bytes: total_per_node,
         };
-        write_xfw_header(&mut f, &hdr)?;
+        if nvfp4 {
+            let mut ext = XfwHeaderV2Ext {
+                inter_col_offset: (n * i_n) as u32,
+                inter_per_node: i_n as u32,
+                hidden_col_offset: (n * h_n) as u32,
+                hidden_per_node: h_n as u32,
+                ..Default::default()
+            };
+            for l in 0..num_layers {
+                ext.layer_formats[l] = 1; // ExpertFormat::Nvfp4Block16
+                ext.layer_expert_stride[l] = expert_stride as u32;
+                ext.layer_gu_bytes[l] = gu_bytes as u32;
+                ext.layer_dn_bytes[l] = dn_bytes as u32;
+                ext.layer_file_offset[l] = XFW_HEADER_BYTES as u64 + (l * num_experts) as u64 * expert_stride as u64;
+            }
+            write_xfw_header_v2(&mut f, &hdr, &ext)?;
+        } else {
+            write_xfw_header(&mut f, &hdr)?;
+        }
         let full_len = ((XFW_HEADER_BYTES as u64 + total_per_node + 4095) & !4095) as u64;
         f.set_len(full_len)?;
         out_paths.push(p.to_string_lossy().to_string());
@@ -365,78 +398,122 @@ fn main() -> io::Result<()> {
                 let file_off = XFW_HEADER_BYTES as u64 + global_eid * expert_stride as u64;
                 for n in 0..num_nodes {
                     buf.fill(0);
-                    // gate/up rows: this node owns rows [n*i_n, (n+1)*i_n) of the intermediate axis.
-                    for r in 0..i_n {
-                        let gr = n * i_n + r;
-                        let row = &mut buf[r * gu_rb..(r + 1) * gu_rb];
-                        let (scales, weights) = row.split_at_mut(2 * h_blks);
-                        let gw_row = &gw[gr * gu_w_row..(gr + 1) * gu_w_row];
-                        let gw_s = &gs[gr * h_bytes..(gr + 1) * h_bytes];
-                        let uw_row = &uw[gr * gu_w_row..(gr + 1) * gu_w_row];
-                        let uw_s = &us[gr * h_bytes..(gr + 1) * h_bytes];
-                        for b in 0..h_blks {
-                            // 32 elements per MXFP4 block = two NVFP4 16-element blocks.
-                            let mut gvals = [0f32; 32];
-                            let mut uvals = [0f32; 32];
-                            for half in 0..2 {
-                                let nb = b * 2 + half;
-                                let g_scale = e4m3_to_f32(gw_s[nb]) * gate_global;
-                                let u_scale = e4m3_to_f32(uw_s[nb]) * up_global;
-                                for j in 0..16 {
-                                    let byte = gw_row[nb * 8 + j / 2];
-                                    let nib = if j % 2 == 0 { byte & 0x0f } else { byte >> 4 };
-                                    gvals[half * 16 + j] = e2m1_from_nibble(nib) * g_scale;
-                                    let byte = uw_row[nb * 8 + j / 2];
-                                    let nib = if j % 2 == 0 { byte & 0x0f } else { byte >> 4 };
-                                    uvals[half * 16 + j] = e2m1_from_nibble(nib) * u_scale;
-                                }
-                            }
-                            let (g_byte, g_scale) =
-                                ue8m0_scale(gvals.iter().fold(0f32, |m, v| m.max(v.abs())));
-                            let (u_byte, u_scale) =
-                                ue8m0_scale(uvals.iter().fold(0f32, |m, v| m.max(v.abs())));
-                            scales[b] = g_byte;
-                            scales[h_blks + b] = u_byte;
-                            for j in 0..16 {
-                                let gcode = encode_e2m1(gvals[2 * j], g_scale);
-                                let gcode2 = encode_e2m1(gvals[2 * j + 1], g_scale);
-                                weights[b * 32 + j] = gcode | (gcode2 << 4);
-                                let ucode = encode_e2m1(uvals[2 * j], u_scale);
-                                let ucode2 = encode_e2m1(uvals[2 * j + 1], u_scale);
-                                weights[b * 32 + 16 + j] = ucode | (ucode2 << 4);
+                    if nvfp4 {
+                        // Native XFW2 record: 64 B meta, then gate/up rows
+                        // ([sg: H/16][su: H/16][interleaved 16 B gate | 16 B up]) and down rows
+                        // ([sd: I/16][down nibbles]). Checkpoint block scales are copied verbatim.
+                        let meta = Nvfp4ExpertMeta {
+                            w13_amax: 6.0 * gate_global,
+                            w13_denom: 6.0,
+                            w2_amax: 6.0 * down_global,
+                            w2_denom: 6.0,
+                            scale_gu: gate_global,
+                            scale_dn: down_global,
+                            _pad: [0; 10],
+                        };
+                        let meta_src = unsafe {
+                            std::slice::from_raw_parts(
+                                &meta as *const Nvfp4ExpertMeta as *const u8,
+                                std::mem::size_of::<Nvfp4ExpertMeta>(),
+                            )
+                        };
+                        buf[..meta_bytes].copy_from_slice(meta_src);
+                        let gu_base = meta_bytes;
+                        for r in 0..i_n {
+                            let gr = n * i_n + r;
+                            let row = &mut buf[gu_base + r * gu_rb..gu_base + (r + 1) * gu_rb];
+                            let (scales, weights) = row.split_at_mut(2 * h_bytes);
+                            scales[..h_bytes].copy_from_slice(&gs[gr * h_bytes..(gr + 1) * h_bytes]);
+                            scales[h_bytes..].copy_from_slice(&us[gr * h_bytes..(gr + 1) * h_bytes]);
+                            let gw_row = &gw[gr * gu_w_row..(gr + 1) * gu_w_row];
+                            let uw_row = &uw[gr * gu_w_row..(gr + 1) * gu_w_row];
+                            for b in 0..h_blks {
+                                weights[b * 32..b * 32 + 16].copy_from_slice(&gw_row[b * 16..(b + 1) * 16]);
+                                weights[b * 32 + 16..b * 32 + 32].copy_from_slice(&uw_row[b * 16..(b + 1) * 16]);
                             }
                         }
-                    }
-                    // down rows: this node owns rows [n*h_n, (n+1)*h_n) of the hidden axis.
-                    for r in 0..h_n {
-                        let gr = n * h_n + r;
-                        let off = gu_bytes + r * dn_rb;
-                        let row = &mut buf[off..off + dn_rb];
-                        let (scales, weights) = row.split_at_mut(i_blks);
-                        let dw_row = &dw[gr * dn_w_row..(gr + 1) * dn_w_row];
-                        let dw_s = &ds[gr * dn_s_row..(gr + 1) * dn_s_row];
-                        for b in 0..i_blks {
-                            let mut vals = [0f32; 32];
-                            for half in 0..2 {
-                                let nb = b * 2 + half;
-                                let scale = e4m3_to_f32(dw_s[nb]) * down_global;
+                        let dn_base = meta_bytes + gu_bytes;
+                        for r in 0..h_n {
+                            let gr = n * h_n + r;
+                            let row = &mut buf[dn_base + r * dn_rb..dn_base + (r + 1) * dn_rb];
+                            let (scales, weights) = row.split_at_mut(inter / 16);
+                            scales.copy_from_slice(&ds[gr * dn_s_row..(gr + 1) * dn_s_row]);
+                            weights.copy_from_slice(&dw[gr * dn_w_row..(gr + 1) * dn_w_row]);
+                        }
+                    } else {
+                        // gate/up rows: this node owns rows [n*i_n, (n+1)*i_n) of the intermediate axis.
+                        for r in 0..i_n {
+                            let gr = n * i_n + r;
+                            let row = &mut buf[r * gu_rb..(r + 1) * gu_rb];
+                            let (scales, weights) = row.split_at_mut(2 * h_blks);
+                            let gw_row = &gw[gr * gu_w_row..(gr + 1) * gu_w_row];
+                            let gw_s = &gs[gr * h_bytes..(gr + 1) * h_bytes];
+                            let uw_row = &uw[gr * gu_w_row..(gr + 1) * gu_w_row];
+                            let uw_s = &us[gr * h_bytes..(gr + 1) * h_bytes];
+                            for b in 0..h_blks {
+                                // 32 elements per MXFP4 block = two NVFP4 16-element blocks.
+                                let mut gvals = [0f32; 32];
+                                let mut uvals = [0f32; 32];
+                                for half in 0..2 {
+                                    let nb = b * 2 + half;
+                                    let g_scale = e4m3_to_f32(gw_s[nb]) * gate_global;
+                                    let u_scale = e4m3_to_f32(uw_s[nb]) * up_global;
+                                    for j in 0..16 {
+                                        let byte = gw_row[nb * 8 + j / 2];
+                                        let nib = if j % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+                                        gvals[half * 16 + j] = e2m1_from_nibble(nib) * g_scale;
+                                        let byte = uw_row[nb * 8 + j / 2];
+                                        let nib = if j % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+                                        uvals[half * 16 + j] = e2m1_from_nibble(nib) * u_scale;
+                                    }
+                                }
+                                let (g_byte, g_scale) =
+                                    ue8m0_scale(gvals.iter().fold(0f32, |m, v| m.max(v.abs())));
+                                let (u_byte, u_scale) =
+                                    ue8m0_scale(uvals.iter().fold(0f32, |m, v| m.max(v.abs())));
+                                scales[b] = g_byte;
+                                scales[h_blks + b] = u_byte;
                                 for j in 0..16 {
-                                    let byte = dw_row[nb * 8 + j / 2];
-                                    let nib = if j % 2 == 0 { byte & 0x0f } else { byte >> 4 };
-                                    vals[half * 16 + j] = e2m1_from_nibble(nib) * scale;
+                                    let gcode = encode_e2m1(gvals[2 * j], g_scale);
+                                    let gcode2 = encode_e2m1(gvals[2 * j + 1], g_scale);
+                                    weights[b * 32 + j] = gcode | (gcode2 << 4);
+                                    let ucode = encode_e2m1(uvals[2 * j], u_scale);
+                                    let ucode2 = encode_e2m1(uvals[2 * j + 1], u_scale);
+                                    weights[b * 32 + 16 + j] = ucode | (ucode2 << 4);
                                 }
                             }
-                            let (byte, scale) =
-                                ue8m0_scale(vals.iter().fold(0f32, |m, v| m.max(v.abs())));
-                            scales[b] = byte;
-                            for j in 0..16 {
-                                let c0 = encode_e2m1(vals[2 * j], scale);
-                                let c1 = encode_e2m1(vals[2 * j + 1], scale);
-                                weights[b * 16 + j] = c0 | (c1 << 4);
+                        }
+                        // down rows: this node owns rows [n*h_n, (n+1)*h_n) of the hidden axis.
+                        for r in 0..h_n {
+                            let gr = n * h_n + r;
+                            let off = gu_bytes + r * dn_rb;
+                            let row = &mut buf[off..off + dn_rb];
+                            let (scales, weights) = row.split_at_mut(i_blks);
+                            let dw_row = &dw[gr * dn_w_row..(gr + 1) * dn_w_row];
+                            let dw_s = &ds[gr * dn_s_row..(gr + 1) * dn_s_row];
+                            for b in 0..i_blks {
+                                let mut vals = [0f32; 32];
+                                for half in 0..2 {
+                                    let nb = b * 2 + half;
+                                    let scale = e4m3_to_f32(dw_s[nb]) * down_global;
+                                    for j in 0..16 {
+                                        let byte = dw_row[nb * 8 + j / 2];
+                                        let nib = if j % 2 == 0 { byte & 0x0f } else { byte >> 4 };
+                                        vals[half * 16 + j] = e2m1_from_nibble(nib) * scale;
+                                    }
+                                }
+                                let (byte, scale) =
+                                    ue8m0_scale(vals.iter().fold(0f32, |m, v| m.max(v.abs())));
+                                scales[b] = byte;
+                                for j in 0..16 {
+                                    let c0 = encode_e2m1(vals[2 * j], scale);
+                                    let c1 = encode_e2m1(vals[2 * j + 1], scale);
+                                    weights[b * 16 + j] = c0 | (c1 << 4);
+                                }
                             }
                         }
-                    }
 
+                    }
                     let fd = outs[n].as_raw_fd();
                     let mut written = 0usize;
                     while written < expert_stride {
@@ -473,8 +550,14 @@ fn main() -> io::Result<()> {
         return Err(err);
     }
 
+    let layer_formats: Vec<String> = if nvfp4 {
+        vec!["nvfp4".to_string(); num_layers]
+    } else {
+        Vec::new()
+    };
+    let block_vec = |rows: usize| -> Vec<usize> { vec![rows / num_nodes / 32; num_nodes] };
     let manifest = XfwPoolManifest {
-        format: "XFW1".to_string(),
+        format: if nvfp4 { "XFW2".to_string() } else { "XFW1".to_string() },
         model_name: model_dir.file_name().unwrap_or_default().to_string_lossy().to_string(),
         source_checkpoint: model_dir.to_string_lossy().to_string(),
         num_layers,
@@ -486,9 +569,9 @@ fn main() -> io::Result<()> {
         act_limit: 0.0,
         act_up_cap: 0.0,
         expert_stride,
-        layer_formats: Vec::new(),
-        inter_blocks_per_node: Vec::new(),
-        hidden_blocks_per_node: Vec::new(),
+        layer_formats,
+        inter_blocks_per_node: if nvfp4 { block_vec(inter) } else { Vec::new() },
+        hidden_blocks_per_node: if nvfp4 { block_vec(hidden) } else { Vec::new() },
         shard_files: out_paths,
     };
     fs::write(out_dir.join("manifest.json"),
