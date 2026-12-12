@@ -2729,14 +2729,23 @@ class _FastTileRoutedHot:
         first_quant: Any,
         act: str,
     ) -> None:
+        from ignition.preparation.persistent import persistent_zeros
+
         self.first_quant = first_quant
         self.tile = FastTileSiTUExperts(weights, tokens=tokens, top_k=top_k, act=act)
+        # The FP32 route accumulator is a per-graph buffer, not a constant: allocate it through
+        # CoreStorage persistent storage and clear it per call.  A `torch.zeros(...)` in the
+        # graph body is constant-folded into a device constant, which Ignition rejects when it
+        # outlives `CoreStorage.transient()`.
+        self.acc = persistent_zeros(
+            (int(tokens), int(weights.w2.shape[1])), dtype=torch.float32, device=weights.w2.device
+        )
 
     def __call__(self, source: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         q1, s1, outer1 = self.first_quant(source)
-        acc = torch.zeros(source.shape, dtype=torch.float32, device=source.device)
-        self.tile.accumulate(q1, s1, outer1, ids, weights, acc)
-        return acc.to(source.dtype)
+        self.acc.zero_()
+        self.tile.accumulate(q1, s1, outer1, ids, weights, self.acc)
+        return self.acc.to(source.dtype)
 
     def accumulate(
         self,
