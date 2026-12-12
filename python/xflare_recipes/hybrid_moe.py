@@ -3302,12 +3302,18 @@ class PreparedHybridSiTUExperts:
             del q1_all, s1_all, outer1_all, stage_ids, stage_weights
 
             if use_chunks:
-                for p in range(self.moe_split):
-                    p0, p1 = p * H, (p + 1) * H
+                # Walk by the caller's real row counts: the decoder may hand back chunks whose
+                # split differs from our `moe_split` (it is read off `self.moe_split`, but the
+                # ladder graph and the tile count need not agree on the boundary).
+                off = 0
+                for chunk_out in out_chunks:
+                    rows = int(chunk_out.shape[0])
+                    src = acc_f32[off : off + rows]
                     if accumulate_into_chunks:
-                        out_chunks[p].add_(acc_f32[p0:p1].to(torch.bfloat16))
+                        chunk_out.add_(src.to(torch.bfloat16))
                     else:
-                        out_chunks[p].copy_(acc_f32[p0:p1])
+                        chunk_out.copy_(src)
+                    off += rows
                 del acc_f32
                 return out_chunks[0]
             if out_chunks is not None and len(out_chunks) == 1:
@@ -3421,12 +3427,18 @@ class PreparedHybridSiTUExperts:
             del q1_all, s1_all, outer1_all, stage_ids, stage_weights
 
             if use_chunks:
-                for p in range(self.moe_split):
-                    p0, p1 = p * H, (p + 1) * H
+                # Walk by the caller's real row counts: the decoder may hand back chunks whose
+                # split differs from our `moe_split` (it is read off `self.moe_split`, but the
+                # ladder graph and the tile count need not agree on the boundary).
+                off = 0
+                for chunk_out in out_chunks:
+                    rows = int(chunk_out.shape[0])
+                    src = acc_f32[off : off + rows]
                     if accumulate_into_chunks:
-                        out_chunks[p].add_(acc_f32[p0:p1].to(torch.bfloat16))
+                        chunk_out.add_(src.to(torch.bfloat16))
                     else:
-                        out_chunks[p].copy_(acc_f32[p0:p1])
+                        chunk_out.copy_(src)
+                    off += rows
                 del acc_f32
                 return out_chunks[0]
             if out_chunks is not None and len(out_chunks) == 1:
