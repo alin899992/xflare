@@ -193,8 +193,13 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
     hybrid_num_layers = model.layers + (1 if use_mtp else 0)
     # Per-layer expert format: 1 = row NVFP4, 0 = b12x MXFP4. Native NVFP4 keeps the
     # checkpoint's block-16 E4M3 scales, so hot/staged experts match the XFW2 pool bytes.
-    layer_formats = (tuple(1 for _ in range(hybrid_num_layers))
-                     if getattr(config, "native_nvfp4", False) else ())
+    # The NextN/MTP layer stays BF16 in the checkpoint and is quantised on the fly into the
+    # b12x layout, so it must keep code 0 even when every routed layer is native NVFP4.
+    layer_formats = (
+        (tuple(1 for _ in range(model.layers)) + ((0,) if use_mtp else ()))
+        if getattr(config, "native_nvfp4", False)
+        else ()
+    )
     hybrid = HybridMoeConfig(
         num_layers=hybrid_num_layers,
         layer_formats=layer_formats,
