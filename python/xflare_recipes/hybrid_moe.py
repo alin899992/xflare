@@ -2728,6 +2728,7 @@ class _FastTileRoutedHot:
         top_k: int,
         first_quant: Any,
         act: str,
+        acc: torch.Tensor | None = None,
     ) -> None:
         from ignition.preparation.persistent import persistent_zeros
 
@@ -2736,10 +2737,13 @@ class _FastTileRoutedHot:
         # The FP32 route accumulator is a per-graph buffer, not a constant: allocate it through
         # CoreStorage persistent storage and clear it per call.  A `torch.zeros(...)` in the
         # graph body is constant-folded into a device constant, which Ignition rejects when it
-        # outlives `CoreStorage.transient()`.
-        self.acc = persistent_zeros(
-            (int(tokens), int(weights.w2.shape[1])), dtype=torch.float32, device=weights.w2.device
-        )
+        # outlives `CoreStorage.transient()`.  Layers execute sequentially, so the runtime
+        # shares one buffer per `(tokens, hidden)` shape instead of one per layer.
+        if acc is None:
+            acc = persistent_zeros(
+                (int(tokens), int(weights.w2.shape[1])), dtype=torch.float32, device=weights.w2.device
+            )
+        self.acc = acc
 
     def __call__(self, source: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         q1, s1, outer1 = self.first_quant(source)
@@ -2851,6 +2855,7 @@ class PreparedHybridSiTUExperts:
                     top_k=self.top_k,
                     first_quant=self.first_quant,
                     act=self.act,
+                    acc=self._shared_hot_acc(self.moe_chunk_tokens, layer_experts.hot_weights),
                 )
                 self.hot_fast = self.hot.tile
             elif use_stage:
@@ -2951,6 +2956,18 @@ class PreparedHybridSiTUExperts:
             )
             self.runtime._shared_situ_stage_pairs[key] = fq  # type: ignore[assignment]
         return fq  # type: ignore[return-value]
+
+    def _shared_hot_acc(self, tokens: int, weights: Any) -> torch.Tensor:
+        """One FP32 route accumulator per `(tokens, hidden)` shape shared by every layer."""
+        from ignition.preparation.persistent import persistent_zeros
+
+        hidden = int(weights.w2.shape[1])
+        key = ("row_hot_acc", tokens, hidden)
+        acc = self.runtime._shared_situ_stage_pairs.get(key)
+        if acc is None:
+            acc = persistent_zeros((tokens, hidden), dtype=torch.float32, device=weights.w2.device)
+            self.runtime._shared_situ_stage_pairs[key] = acc  # type: ignore[assignment]
+        return acc  # type: ignore[return-value]
 
     def functional(self, *, session: PreparationSession):
         """`PreparedRoutedExperts(...).functional()` compatibility for the routed-expert hook."""
