@@ -425,10 +425,12 @@ class GlmWeightLoader(DirectWeightLoader):
         s13 = persistent_zeros((count, 2 * local, hidden // 16), dtype=torch.float8_e4m3fn, device=device)
         w2 = persistent_zeros((count, hidden, local // 2), dtype=torch.uint8, device=device)
         s2 = persistent_zeros((count, hidden, local // 16), dtype=torch.float8_e4m3fn, device=device)
-        w13[:, :local].copy_(up_w)
-        w13[:, local:].copy_(gate_w)
-        s13[:, :local].copy_(up_s)
-        s13[:, local:].copy_(gate_s)
+        # `MiniExperts` rows are `gate[r] -> 2*r`, `up[r] -> 2*r+1` (the same order the
+        # NVFP4 stage repacker emits), so the fused gate/up projection interleaves.
+        w13[:, 0::2].copy_(gate_w)
+        w13[:, 1::2].copy_(up_w)
+        s13[:, 0::2].copy_(gate_s)
+        s13[:, 1::2].copy_(up_s)
         w2.copy_(down_w)
         s2.copy_(down_s)
         del up_w, up_s, gate_w, gate_s, down_w, down_s
