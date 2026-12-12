@@ -207,9 +207,12 @@ def prepare_rank_tp1(snapshot, config, *, progress=None, core_storage=None):
         stage_prefill=config.stage_prefill,
         stage_dma=config.stage_dma,
         stage_layer_end=None,
-        max_moe_chunk_tokens=8192,
+        # Row-layout (native NVFP4) experts run on the fast-tile kernel, so the b12x
+        # workspace ceiling that forced 8192 for MXFP4 no longer applies.
+        max_moe_chunk_tokens=16384 if layer_formats else 8192,
         dynamic_hot_swap=config.dynamic_hot_swap,
         cpushare_prefill=config.cpushare_prefill,
+        activation="silu",
     )
     runtime = HybridMoeRuntime(hybrid, device=device, core_storage=core_storage)
     hot = load_glm_hot_expert_profile(

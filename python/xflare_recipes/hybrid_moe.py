@@ -78,6 +78,7 @@ class HybridMoeConfig:
     stage_layer_end: int | None = 20  # Layer upper bound for Stage-DMA prefill (`None` = all `num_layers`; `20` = DS4.1 encoder)
     max_moe_chunk_tokens: int = 16384  # Max tokens per sub-call inside Stage-DMA prefill (`16384` b12x / compacted SiTU)
     layer_formats: tuple[int, ...] = ()  # Per-layer format code (`0`=b12x_mxfp4, `1`=row_nvfp4, `2`=row_mxfp8)
+    activation: str = "silu"  # Activation of row-format (`MiniExperts`) experts: `silu` (GLM) / `situ` (Inkling-2)
     dynamic_hot_swap: bool = False  # Phase 3.5 zero-cost inter-step async DMA dynamic GPU hot-slot swap
     cpushare_prefill: bool = False  # v2.3 zero-VRAM cooperative Prefill CPU-Share (offload last 2 cold tiles)
     elastic_hot_slots: int = 0  # Read-only DDR5-backed elastic GPU hot slots sharing the prefill/stage arena
@@ -2709,6 +2710,46 @@ class FastTileSiTUExperts:
         self._execute(q1, s1, outer1, ids, weights, acc_f32)
 
 
+class _FastTileRoutedHot:
+    """Adapt `FastTileSiTUExperts` to the `hot(source, ids, weights) -> out` contract.
+
+    The b12x path hands `PreparedSiTUExperts` raw activations and lets that kernel do the
+    block quantisation itself; the fast-tile runner instead consumes pre-quantised
+    ``(q, s, outer)`` planes, so this adapter runs the shared first-quant projection and
+    accumulates FP32 routes back into the caller's dtype.  It exists so a row-layout
+    (`MiniExperts`) hot slot set can serve decode and prefill without any b12x dependency.
+    """
+
+    def __init__(
+        self,
+        weights: Any,
+        *,
+        tokens: int,
+        top_k: int,
+        first_quant: Any,
+        act: str,
+    ) -> None:
+        self.first_quant = first_quant
+        self.tile = FastTileSiTUExperts(weights, tokens=tokens, top_k=top_k, act=act)
+
+    def __call__(self, source: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
+        q1, s1, outer1 = self.first_quant(source)
+        acc = torch.zeros(source.shape, dtype=torch.float32, device=source.device)
+        self.tile.accumulate(q1, s1, outer1, ids, weights, acc)
+        return acc.to(source.dtype)
+
+    def accumulate(
+        self,
+        q1: torch.Tensor,
+        s1: torch.Tensor,
+        outer1: torch.Tensor,
+        ids: torch.Tensor,
+        weights: torch.Tensor,
+        acc_f32: torch.Tensor,
+    ) -> None:
+        self.tile.accumulate(q1, s1, outer1, ids, weights, acc_f32)
+
+
 class PreparedHybridSiTUExperts:
     """Prepared hybrid CPU/GPU SiTU routed experts (`MiniExperts` NVFP4 & MXFP8 via ABI v9 / v9.1).
 
@@ -2720,9 +2761,12 @@ class PreparedHybridSiTUExperts:
       with Phase-A attention-overlapped batch prefetch + SM120 `FastTileSiTUExperts`.
     """
 
-    def __init__(self, layer_experts: HybridLayerExperts, *, tokens: int, top_k: int) -> None:
+    def __init__(self, layer_experts: HybridLayerExperts, *, tokens: int, top_k: int, act: str = "situ") -> None:
+        if act not in ("situ", "silu"):
+            raise ValueError("hybrid routed activation must be situ or silu")
         from hyperflare_recipes.components.situ_experts import PreparedSiTUExperts
 
+        self.act = act
         self.layer = layer_experts.layer
         self.hot_slot_map = layer_experts.hot_slot_map
         self.hot_slots = int(layer_experts.hot_slots)
@@ -2785,7 +2829,22 @@ class PreparedHybridSiTUExperts:
         self.hot_fast: FastTileSiTUExperts | None = None
         self.first_quant: FastFirstQuantSiTU | None = None
         if self.hot_slots > 0 and layer_experts.hot_weights is not None:
-            if use_stage:
+            if self.act == "silu":
+                # SwiGLU hot slots: the upstream `PreparedSiTUExperts` kernel hard-codes the
+                # SiTU tanh clamps, so the hot slots run on the fast-tile runner (which
+                # carries a `SILU` constexpr) for decode *and* prefill -- one row-layout
+                # representation only, no b12x twin.
+                is_nvfp4 = bool(getattr(layer_experts.hot_weights, "nvfp4", False))
+                self.first_quant = self._shared_first_quant(self.tokens, is_nvfp4)
+                self.hot = _FastTileRoutedHot(
+                    layer_experts.hot_weights,
+                    tokens=self.moe_chunk_tokens,
+                    top_k=self.top_k,
+                    first_quant=self.first_quant,
+                    act=self.act,
+                )
+                self.hot_fast = self.hot.tile
+            elif use_stage:
                 self.hot_fast = FastTileSiTUExperts(
                     layer_experts.hot_weights,
                     tokens=self.moe_chunk_tokens,
@@ -2820,16 +2879,8 @@ class PreparedHybridSiTUExperts:
                 else self.runtime.stage_experts_by_fmt[self.expert_format][0]
             )
             is_nvfp4 = bool(sample_w.nvfp4)
-            fq_key = ("first_quant", self.tokens, self.runtime.config.hidden_size, is_nvfp4)
-            fq = self.runtime._shared_situ_stage_pairs.get(fq_key)
-            if fq is None:
-                fq = FastFirstQuantSiTU(
-                    tokens=self.tokens,
-                    hidden=self.runtime.config.hidden_size,
-                    nvfp4=is_nvfp4,
-                )
-                self.runtime._shared_situ_stage_pairs[fq_key] = fq  # type: ignore[assignment]
-            self.first_quant = fq  # type: ignore[assignment]
+            if self.first_quant is None:
+                self.first_quant = self._shared_first_quant(self.tokens, is_nvfp4)
 
             self.tile_eids = self.runtime.layer_tile_eids[self.layer]
             self.tile_maps = self.runtime.layer_tile_maps[self.layer]
@@ -2851,7 +2902,7 @@ class PreparedHybridSiTUExperts:
                 cached_ring = self.runtime._shared_situ_stage_pairs.get(ring_key)
                 if cached_ring is None:
                     cached_ring = tuple(
-                        FastTileSiTUExperts(rw, tokens=self.moe_chunk_tokens, top_k=self.top_k)
+                        FastTileSiTUExperts(rw, tokens=self.moe_chunk_tokens, top_k=self.top_k, act=self.act)
                         for rw in ring_weights
                     )
                     self.runtime._shared_situ_stage_pairs[ring_key] = cached_ring  # type: ignore[assignment]
@@ -2866,16 +2917,35 @@ class PreparedHybridSiTUExperts:
                         stage_pair_weights[0],
                         tokens=self.moe_chunk_tokens,
                         top_k=self.top_k,
+                        act=self.act,
                     )
                     m1 = FastTileSiTUExperts(
                         stage_pair_weights[1],
                         tokens=self.moe_chunk_tokens,
                         top_k=self.top_k,
+                        act=self.act,
                     )
                     cached_pair = (m0, m1)
                     self.runtime._shared_situ_stage_pairs[stage_key] = cached_pair
                 self.stage_moe_pair = cached_pair
                 self.stage_tensors_pair = self.runtime.stage_tensors_v9_by_fmt[self.expert_format]
+
+    def _shared_first_quant(self, tokens: int, is_nvfp4: bool) -> FastFirstQuantSiTU:
+        """One shared block-quantisation projection per `(tokens, hidden, format)` shape."""
+        key = ("first_quant", tokens, self.runtime.config.hidden_size, is_nvfp4)
+        fq = self.runtime._shared_situ_stage_pairs.get(key)
+        if fq is None:
+            fq = FastFirstQuantSiTU(
+                tokens=tokens,
+                hidden=self.runtime.config.hidden_size,
+                nvfp4=is_nvfp4,
+            )
+            self.runtime._shared_situ_stage_pairs[key] = fq  # type: ignore[assignment]
+        return fq  # type: ignore[return-value]
+
+    def functional(self, *, session: PreparationSession):
+        """`PreparedRoutedExperts(...).functional()` compatibility for the routed-expert hook."""
+        return self
 
     def can_prefetch_stage_ring(self) -> bool:
         return (
@@ -3324,6 +3394,22 @@ def install_prepared_routed_experts_hook() -> None:
 
     def _xflare_new(cls, source=None, experts=None, *args, **kwargs):
         if getattr(experts, "_is_xflare_hybrid_experts", False):
+            runtime = getattr(experts, "runtime", None)
+            fmt = (
+                runtime.config.format_for_layer(experts.layer)
+                if runtime is not None
+                else EXPERT_FMT_B12X_MXFP4
+            )
+            if fmt != EXPERT_FMT_B12X_MXFP4:
+                # Row-layout (`MiniExperts`) experts: the activation lives in the tile kernel,
+                # so dispatch to the fast-tile runner instead of the b12x prepared path.
+                ids = args[0] if args else kwargs.get("ids")
+                return PreparedHybridSiTUExperts(
+                    experts,
+                    tokens=int(source.shape[0]),
+                    top_k=int(ids.shape[1]),
+                    act=getattr(runtime.config, "activation", "silu"),
+                )
             return PreparedHybridRoutedExperts.from_hybrid_layer(source, experts, *args, **kwargs)
         return orig_new(cls, source, experts, *args, **kwargs)
 

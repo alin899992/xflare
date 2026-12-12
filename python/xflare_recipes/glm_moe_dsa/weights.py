@@ -445,14 +445,10 @@ class GlmWeightLoader(DirectWeightLoader):
                         runtime) -> object:
         """Hot experts in the format the runtime was exported for (native NVFP4 or MXFP4)."""
         if runtime.config.format_for_layer(self._layer_for_prefix(prefix)) == 1:
-            # b12x native ModelOpt NVFP4 prepared experts (keeps checkpoint bytes and gains).
-            # A16 keeps BF16 activations so the comparison isolates the weight format.
-            config = self.config
-            return self.load_fp4_experts(
-                tuple(f"{prefix}.{i}" for i in ids),
-                hidden_size=config.hidden, intermediate_size=config.moe_intermediate,
-                intermediate_range=(first, last), format="nvfp4", activation_mode="a16",
-            )
+            # Row-layout native ModelOpt NVFP4 expert tensors: the checkpoint's block-16
+            # scales and (amax, denominator) pair are kept verbatim, so the hot slots match
+            # the XFW2 pool bytes and run on the fast-tile kernel (no b12x twin layout).
+            return self._nvfp4_experts(prefix, ids, first, last)
         return self._mxfp4_experts(prefix, ids, first, last)
 
     @staticmethod
