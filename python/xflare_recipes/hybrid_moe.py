@@ -3046,7 +3046,19 @@ class PreparedHybridSiTUExperts:
         accumulate_into_chunks: bool = False,
         prefetched_tiles: int = 0,
         acc_f32_buf: torch.Tensor | None = None,
+        router_logits: torch.Tensor | None = None,
+        shared_fn: Any = None,
     ) -> torch.Tensor:
+        # `router_logits` is accepted for `PreparedRoutedExperts` call compatibility: the hybrid
+        # path receives the already-selected `ids`/`weights` and never re-runs the router.
+        del router_logits
+        if shared_fn is not None and out_chunks is None:
+            # Shared-expert overlap: run the caller's shared projection around the routed math.
+            shared = shared_fn()
+            return self(
+                source, ids, weights,
+                prefetched_tiles=prefetched_tiles, acc_f32_buf=acc_f32_buf,
+            ) + shared
         ids_i32 = ids.to(torch.int32)
         w_f32 = weights.to(torch.float32)
 
