@@ -214,15 +214,25 @@ class PreparedSharedExpert:
             act = torch.nn.functional.silu(gate.float()).to(torch.bfloat16) * up
         if self._down_functional:
             return self.down(act)
-        self.act.copy_(act)
-        return self.down(self.act)
+        # The tail chunk of a ragged split is shorter than the scratch plane.
+        self.act[: act.shape[0]].copy_(act)
+        return self.down(self.act[: act.shape[0]])
 
     def __call__(self, normalized: torch.Tensor) -> torch.Tensor:
         if normalized.shape[0] <= self.sub_tokens:
             return self._run_chunk(normalized)
         out = torch.empty_like(normalized)
         for s0 in range(0, normalized.shape[0], self.sub_tokens):
-            out[s0:s0 + self.sub_tokens].copy_(self._run_chunk(normalized[s0:s0 + self.sub_tokens]))
+            chunk = normalized[s0:s0 + self.sub_tokens]
+            rows = int(chunk.shape[0])
+            if rows < self.sub_tokens:
+                # The projections are prepared for exactly `sub_tokens` rows, so pad the tail
+                # chunk instead of feeding it a short batch, then keep the valid rows.
+                padded = torch.zeros((self.sub_tokens, chunk.shape[1]), dtype=chunk.dtype, device=chunk.device)
+                padded[:rows].copy_(chunk)
+                out[s0:s0 + rows].copy_(self._run_chunk(padded)[:rows])
+            else:
+                out[s0:s0 + self.sub_tokens].copy_(self._run_chunk(chunk))
         return out
 
 
@@ -246,15 +256,25 @@ class PreparedDenseMlp:
     def _run_chunk(self, x: torch.Tensor) -> torch.Tensor:
         gate = self.gate(x)
         up = self.up(x)
-        self.act.copy_(torch.nn.functional.silu(gate.float()).to(torch.bfloat16) * up)
-        return self.down(self.act)
+        act = torch.nn.functional.silu(gate.float()).to(torch.bfloat16) * up
+        self.act[: act.shape[0]].copy_(act)
+        return self.down(self.act[: act.shape[0]])
 
     def __call__(self, normalized: torch.Tensor) -> torch.Tensor:
         if normalized.shape[0] <= self.sub_tokens:
             return self._run_chunk(normalized)
         out = torch.empty_like(normalized)
         for s0 in range(0, normalized.shape[0], self.sub_tokens):
-            out[s0:s0 + self.sub_tokens].copy_(self._run_chunk(normalized[s0:s0 + self.sub_tokens]))
+            chunk = normalized[s0:s0 + self.sub_tokens]
+            rows = int(chunk.shape[0])
+            if rows < self.sub_tokens:
+                # The projections are prepared for exactly `sub_tokens` rows, so pad the tail
+                # chunk instead of feeding it a short batch, then keep the valid rows.
+                padded = torch.zeros((self.sub_tokens, chunk.shape[1]), dtype=chunk.dtype, device=chunk.device)
+                padded[:rows].copy_(chunk)
+                out[s0:s0 + rows].copy_(self._run_chunk(padded)[:rows])
+            else:
+                out[s0:s0 + self.sub_tokens].copy_(self._run_chunk(chunk))
         return out
 
 
