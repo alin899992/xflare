@@ -2729,6 +2729,7 @@ class _FastTileRoutedHot:
         first_quant: Any,
         act: str,
         acc: torch.Tensor | None = None,
+        out: torch.Tensor | None = None,
     ) -> None:
         from ignition.preparation.persistent import persistent_zeros
 
@@ -2744,12 +2745,20 @@ class _FastTileRoutedHot:
                 (int(tokens), int(weights.w2.shape[1])), dtype=torch.float32, device=weights.w2.device
             )
         self.acc = acc
+        if out is None:
+            out = persistent_zeros(
+                (int(tokens), int(weights.w2.shape[1])), dtype=torch.bfloat16, device=weights.w2.device
+            )
+        self.out = out
 
     def __call__(self, source: torch.Tensor, ids: torch.Tensor, weights: torch.Tensor) -> torch.Tensor:
         q1, s1, outer1 = self.first_quant(source)
         self.acc.zero_()
         self.tile.accumulate(q1, s1, outer1, ids, weights, self.acc)
-        return self.acc.to(source.dtype)
+        # Cast into a persistent output: `.to()` would allocate the graph output inside the
+        # transient pool, where it outlives `CoreStorage.transient()`.
+        self.out.copy_(self.acc)
+        return self.out
 
     def accumulate(
         self,
@@ -2856,6 +2865,7 @@ class PreparedHybridSiTUExperts:
                     first_quant=self.first_quant,
                     act=self.act,
                     acc=self._shared_hot_acc(self.moe_chunk_tokens, layer_experts.hot_weights),
+                    out=self._shared_hot_out(self.moe_chunk_tokens, layer_experts.hot_weights),
                 )
                 self.hot_fast = self.hot.tile
             elif use_stage:
@@ -2956,6 +2966,18 @@ class PreparedHybridSiTUExperts:
             )
             self.runtime._shared_situ_stage_pairs[key] = fq  # type: ignore[assignment]
         return fq  # type: ignore[return-value]
+
+    def _shared_hot_out(self, tokens: int, weights: Any) -> torch.Tensor:
+        """One BF16 routed output buffer per `(tokens, hidden)` shape shared by every layer."""
+        from ignition.preparation.persistent import persistent_zeros
+
+        hidden = int(weights.w2.shape[1])
+        key = ("row_hot_out", tokens, hidden)
+        out = self.runtime._shared_situ_stage_pairs.get(key)
+        if out is None:
+            out = persistent_zeros((tokens, hidden), dtype=torch.bfloat16, device=weights.w2.device)
+            self.runtime._shared_situ_stage_pairs[key] = out  # type: ignore[assignment]
+        return out  # type: ignore[return-value]
 
     def _shared_hot_acc(self, tokens: int, weights: Any) -> torch.Tensor:
         """One FP32 route accumulator per `(tokens, hidden)` shape shared by every layer."""
