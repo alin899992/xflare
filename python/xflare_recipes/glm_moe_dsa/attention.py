@@ -32,7 +32,7 @@ from .config import ModelConfig
 from .pool import INDEX_RECORD_BYTES, KV_DTYPE, KV_RECORD_BYTES, PAGE_TOKENS
 
 ROPE_SCALE = 1.0
-ATTN_SUBCHUNK = 8192
+ATTN_SUBCHUNK = 65536  # TODO: restore 8192 once the ragged tail chunk is handled
 
 
 # ---------------------------------------------------------------------------
