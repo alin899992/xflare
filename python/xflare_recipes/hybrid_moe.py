@@ -2423,7 +2423,7 @@ class PreparedElasticSiTUExperts:
 class FastFirstQuantSiTU:
     """Quantizes `source` `[T, H]` once per layer across `hot` and all `11` Stage-DMA tiles (saves 11/12 quantizations)."""
 
-    def __init__(self, *, tokens: int, hidden: int, nvfp4: bool) -> None:
+    def __init__(self, *, tokens: int, hidden: int, nvfp4: bool, device: torch.device | None = None) -> None:
         from torch.fx.experimental.proxy_tensor import get_proxy_mode
         import triton
         from triton.runtime.jit import MockTensor
@@ -2439,6 +2439,23 @@ class FastFirstQuantSiTU:
         self._prepare_triton = prepare_triton
         self._launch_triton = launch_triton
         self.programs: dict[str, Any] = {}
+        # Persistent quantisation planes: per-call `torch.empty` leaves the first graph's
+        # tensors pinned in the transient pool once a launcher keeps referencing them.
+        self._planes: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None
+        if device is not None:
+            from ignition.preparation.persistent import persistent_zeros
+
+            q_dt = torch.uint8 if self.nvfp4 else torch.float8_e4m3fn
+            s_dt = torch.float8_e4m3fn if self.nvfp4 else torch.uint8
+            self._planes = (
+                persistent_zeros(
+                    (self.tokens, self.hidden // 2 if self.nvfp4 else self.hidden), dtype=q_dt, device=device
+                ),
+                persistent_zeros(
+                    (self.tokens, self.hidden // (16 if self.nvfp4 else 32)), dtype=s_dt, device=device
+                ),
+                persistent_zeros((self.tokens,), dtype=torch.float32, device=device),
+            )
         mock = lambda dtype: MockTensor(dtype, (1,))
         self._run(mock(torch.bfloat16), mock=mock)
 
@@ -2457,6 +2474,8 @@ class FastFirstQuantSiTU:
         s_dt = torch.float8_e4m3fn if fp4 else torch.uint8
         if mock is not None:
             q, s, outer = mock(q_dt), mock(s_dt), mock(torch.float32)
+        elif self._planes is not None:
+            q, s, outer = self._planes
         else:
             dev = source.device
             q = torch.empty((m, k // 2 if fp4 else k), dtype=q_dt, device=dev)
@@ -2963,6 +2982,7 @@ class PreparedHybridSiTUExperts:
                 tokens=tokens,
                 hidden=self.runtime.config.hidden_size,
                 nvfp4=is_nvfp4,
+                device=self.runtime.device,
             )
             self.runtime._shared_situ_stage_pairs[key] = fq  # type: ignore[assignment]
         return fq  # type: ignore[return-value]
