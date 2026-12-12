@@ -144,6 +144,10 @@ class HybridMoeRuntime:
         self._sentinel_u8: torch.Tensor | None = None
         self._sentinel_f32: torch.Tensor | None = None
         self._sentinel_i32_1d: torch.Tensor | None = None
+        # Materialise the ABI v9 optional-plane sentinels up front: creating them lazily inside a
+        # traced region records an `is None` Dynamo guard that then fails on the next warm run.
+        if self.config.host_mode == "mailbox":
+            self.get_v9_sentinels()
         # Shared preparation-only example buffers keyed by shape to avoid 40x VRAM duplication!
         self._example_routes: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
         self._example_mxfp8: dict[tuple[int, int], tuple[torch.Tensor, torch.Tensor]] = {}
